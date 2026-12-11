@@ -8,9 +8,14 @@ answers cite "Apple 10-K FY2024, Item 7".
 from __future__ import annotations
 
 import re
+import warnings
+from collections import Counter
 from dataclasses import dataclass
 
-from bs4 import BeautifulSoup, Tag
+from bs4 import BeautifulSoup, Tag, XMLParsedAsHTMLWarning
+
+# Inline XBRL filings are XHTML; the lenient HTML parser handles them fine.
+warnings.filterwarnings("ignore", category=XMLParsedAsHTMLWarning)
 
 ITEM_TITLES: dict[str, str] = {
     "1": "Business",
@@ -49,6 +54,12 @@ _ITEM_HEADING = re.compile(
     r"^[ \t]*(?:\|[ \t]*)?item[ \t\xa0]+(1a|1b|1c|7a|9a|9b|9c|1[0-6]|[1-9])\b[ \t]*[.:\-–—]?",
     re.IGNORECASE | re.MULTILINE,
 )
+
+
+# Quote marks and punctuation that show an "Item 7" line is a cross-reference in running
+# text ('see "Item 7. Management's Discussion..."'), not a heading.
+_REFERENCE_BEFORE = ('"', "\u201c", "(")
+_REFERENCE_AFTER = ('"', "\u201d", ",", ".", ")", ";")
 
 
 @dataclass(frozen=True)
@@ -107,6 +118,41 @@ def html_to_text(html: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+def _line_at(text: str, start: int) -> str:
+    end = text.find("\n", start)
+    return text[start : end if end != -1 else len(text)]
+
+
+def _heading_matches(text: str) -> list[re.Match[str]]:
+    """Item headings, without page running headers and cross-references.
+
+    - Running headers: some filers repeat a bare "Item 7" line at the top of every page.
+      A bare label line that occurs three or more times is treated as a page header.
+    - Cross-references: 'see "Item 1. Business" above' can start a line once tags are
+      turned into line breaks; a quote just before it or punctuation right after it
+      gives it away.
+    """
+    matches = list(_ITEM_HEADING.finditer(text))
+    bare = Counter(
+        _line_at(text, m.start()).strip(" |.:")
+        for m in matches
+        if _line_at(text, m.start()).strip(" |.:").lower().startswith("item")
+        and _line_at(text, m.start()).strip(" |.:").lower().replace("item", "", 1).strip()
+        == m.group(1).lower()
+    )
+    kept = []
+    for m in matches:
+        line = _line_at(text, m.start())
+        if bare.get(line.strip(" |.:"), 0) >= 3:
+            continue
+        before = text[: m.start()].rstrip()
+        after = text[m.start() + len(line) :].lstrip()
+        if before.endswith(_REFERENCE_BEFORE) or after.startswith(_REFERENCE_AFTER):
+            continue
+        kept.append(m)
+    return kept
+
+
 def split_items(text: str) -> list[Section]:
     """Split filing text into Items.
 
@@ -114,7 +160,7 @@ def split_items(text: str) -> list[Section]:
     at the start of the real section. For each Item we keep the longest span between
     its heading and the next heading, which is the real section.
     """
-    matches = list(_ITEM_HEADING.finditer(text))
+    matches = _heading_matches(text)
     best: dict[str, str] = {}
     for current, following in zip(matches, matches[1:] + [None], strict=True):
         item = current.group(1).upper()

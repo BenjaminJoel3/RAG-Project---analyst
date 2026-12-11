@@ -26,6 +26,7 @@ def main() -> None:
     parser.add_argument("--years", nargs="+", type=int, default=list(DEFAULT_FISCAL_YEARS))
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
 
     settings = Settings()
     client = EdgarClient(
@@ -49,9 +50,14 @@ def main() -> None:
 
         for filing in filings:
             sections = parse_10k(client.download_filing(filing))
-            if not any(s.item == "7" for s in sections):
+            mdna = next((s for s in sections if s.item == "7"), None)
+            if mdna is None or len(mdna.text) < 5000:
+                # Some filers (for example JPMorgan) publish the annual report with a
+                # cross-reference index instead of the standard Item layout.
                 log.warning(
-                    "%s FY%s: Item 7 not found, check the parser", ticker, filing.fiscal_year
+                    "%s FY%s: Item 7 missing or very short; non-standard layout?",
+                    ticker,
+                    filing.fiscal_year,
                 )
             chunks = chunk_filing(filing, sections)
             out = chunks_dir / f"{ticker}_FY{filing.fiscal_year}.jsonl"
